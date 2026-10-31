@@ -14,16 +14,38 @@ jobs:
       - run: sh tests/run.sh
       - run: shellcheck install.sh tests/run.sh
   haproxy-config:
-    runs-on: ubuntu-latest
-    container: haproxy:2.8
+    runs-on: ubuntu-24.04            # ships HAProxy 2.8
     steps:
       - uses: actions/checkout@v4
-      - name: generated block passes haproxy -c
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq haproxy >/dev/null && haproxy -v | head -1
+      - name: owl-patch check / apply / remove on a sample config
         run: |
-          apt-get update -qq && apt-get install -y -qq python3 >/dev/null
           mkdir -p /tmp/o
-          printf 'global\ndefaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\nfrontend http-in\n  bind :8080\n  default_backend b\nbackend b\n  server s 127.0.0.1:9\n' > /tmp/o/haproxy.cfg
-          printf '[patch]\nhaproxy_cfg=/tmp/o/haproxy.cfg\nfrontend=http-in\nhosts=app.example.edu\npaths=/docs/download\nnumeric_params=doc_id,term\npage=/tmp/o/owl-block.html\nsession_cookie=PHPSESSID\nreload_cmd=true\n' > /tmp/o/p.conf
+          printf 'global
+defaults
+  mode http
+  timeout client 5s
+  timeout server 5s
+  timeout connect 5s
+frontend http-in
+  bind :8080
+  default_backend b
+backend b
+  server s 127.0.0.1:9
+' > /tmp/o/haproxy.cfg
+          printf '[patch]
+haproxy_cfg=/tmp/o/haproxy.cfg
+frontend=http-in
+hosts=app.example.edu
+paths=/docs/download
+numeric_params=doc_id,term
+page=/tmp/o/owl-block.html
+session_cookie=PHPSESSID
+reload_cmd=true
+' > /tmp/o/p.conf
+          python3 bin/owl-patch -c /tmp/o/p.conf check
           python3 bin/owl-patch -c /tmp/o/p.conf apply
+          grep -q ">>> owl-secure" /tmp/o/haproxy.cfg
           haproxy -c -f /tmp/o/haproxy.cfg
           python3 bin/owl-patch -c /tmp/o/p.conf remove
+          ! grep -q "owl-secure" /tmp/o/haproxy.cfg
