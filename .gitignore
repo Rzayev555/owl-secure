@@ -1,0 +1,9 @@
+*.pyc
+__pycache__/
+*.md.out
+r.md
+*.log
+*.cfg.copy*
+.owl-test/
+tests/.report.md
+!tests/sample.log

@@ -1,0 +1,35 @@
+# /etc/owl-secure.conf -- read by owl-secure (log analysis) and owl-patch (virtual patch)
+
+[log]
+# comma separated, globs and .gz allowed
+files = /var/log/haproxy.log
+# auto | captures ({Host|Real-IP|Session} braces) | quoted ("Host" "Real-IP" "Session" at the end of the line)
+format = auto
+
+[app]
+# only these Host headers (empty = all)
+hosts = app.example.edu
+# a login is a POST to one of these paths; the status tells success / failure
+login_paths = /,/login,/az/login
+login_ok = 302,303
+login_fail = 200,401
+# statuses that mean "the proxy stopped it"
+blocked_codes = 403,429
+
+[patch]
+haproxy_cfg = /etc/haproxy/haproxy.cfg
+# frontend that receives the traffic (the block goes after its last `bind` line)
+frontend = http-in
+hosts = app.example.edu
+# optional path prefixes (empty = every path on those hosts)
+paths = /docs/download
+# run `owl-secure learn /docs/download` and copy the NUMERIC ones here
+numeric_params = doc_id,course_id,year,term
+page = /etc/haproxy/errors/owl-block.html
+# cf = Cloudflare CF-Connecting-IP | src = TCP source | header:X-Real-IP
+real_ip = cf
+# show the first 8 chars of this cookie on the block page (empty = do not show)
+session_cookie = PHPSESSID
+org_name = Information Security Office
+contact = İT dəstək
+reload_cmd = systemctl reload haproxy

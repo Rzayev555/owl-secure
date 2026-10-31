@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""owl-secure -- HAProxy log forensics + virtual-patch helper for web apps behind HAProxy.
+
+Commands (all read-only, they only read the HAProxy log):
+  scan        attack attempts (SQLi, XSS, traversal, RCE, secret files, scanners) per IP/session,
+              and how many of them PASSED the proxy (status != 403/429)
+  who  KEY    full timeline of one session ID or IP: logins, pages, attack attempts
+  bruteforce  IPs with many failed logins followed by a success (possible guessed password)
+  learn PATH  which query parameters on PATH are always numeric -> safe acl lines for the patch
+  report KEY  Markdown incident report for one session/IP (hand it to the developers)
+
+Config: /etc/owl-secure.conf (INI), override with -c FILE. Every value has a default.
+Log: HAProxy httplog with captured request headers, in one of two layouts (see [log] format):
+  captures  ...  {Host|Real-IP|Session}        standard "capture request header" braces
+  quoted    ...  "" "" "Host" "Real-IP" "Session"   captures logged as separate quoted fields
+"""
+import argparse, collections, configparser, glob, gzip, ipaddress, os, re, sys, urllib.parse
+from datetime import datetime
+
+VERSION = "1.0.0"
+
+DEFAULTS = {
+    "log": {"files": "/var/log/haproxy.log", "format": "auto"},
+    "app": {
+        "hosts": "",                       # empty = every host
+        "login_paths": "/,/login,/az/login,/ru/login,/en/login",
+        "login_ok": "302,303",
+        "login_fail": "200,401",
+        "blocked_codes": "403,429",
+    },
+}
+
+ATTACKS = [
+    ("SQLi", re.compile(r"(union(\s|\+|%20|/\*.*?\*/)+(all(\s|\+|%20)+)?select|\bselect\b.{0,60}\bfrom\b|sleep\s*\(\s*\d|benchmark\s*\(|pg_sleep|waitfor\s+delay|information_schema|extractvalue\s*\(|updatexml\s*\(|\border\s+by\s+\d+|'\s*(or|and)\s+['\d]|=[^&=]*\d'(\s|&|$)|=[^&=]*'\s*(--|#|/\*)|--\s*-?(&|$)|;\s*(drop|insert|update|delete)\b)", re.I)),
+    ("XSS", re.compile(r"(<\s*script|javascript:|onerror\s*=|onload\s*=|<\s*svg|<\s*img[^>]+src)", re.I)),
+    ("Traversal", re.compile(r"(\.\./|\.\.\\|/etc/passwd|win\.ini|/proc/self)", re.I)),
+    ("RCE", re.compile(r"(\$\{jndi:|vendor/phpunit|eval-stdin|/cgi-bin/|_ignition|/actuator|/console/|cmd=|;\s*(wget|curl)\s|/HNAP1|/bsh\.servlet|\|\s*sh\b)", re.I)),
+    ("Secret file", re.compile(r"(/\.env\b|/\.git/|/\.svn/|/\.aws/|id_rsa|/\.htpasswd|wp-config\.php|\.(sql|bak|old|swp)(\?|$))", re.I)),
+    ("Scanner", re.compile(r"(wp-login\.php|xmlrpc\.php|/wp-admin|/wp-includes|phpmyadmin|/pma/|/manager/html|/adminer|/webshell|/shell\.php|/boaform)", re.I)),
+]
+
+# ---------------------------------------------------------------- config / log parsing
+def load_conf(path):
+    cp = configparser.ConfigParser()
+    cp.read_dict(DEFAULTS)
+    if path and os.path.exists(path):
+        cp.read(path)
+    c = {
+        "files": [f.strip() for f in cp["log"]["files"].split(",") if f.strip()],
+        "format": cp["log"]["format"].strip(),
+        "hosts": {h.strip().lower() for h in cp["app"]["hosts"].split(",") if h.strip()},
+        "login_paths": {p.strip() for p in cp["app"]["login_paths"].split(",") if p.strip()},
+        "login_ok": {x.strip() for x in cp["app"]["login_ok"].split(",")},
+        "login_fail": {x.strip() for x in cp["app"]["login_fail"].split(",")},
+        "blocked": {x.strip() for x in cp["app"]["blocked_codes"].split(",")},
+    }
+    return c
+
+HEAD = re.compile(r'^(?P<ts>\S+) \S+ \S+: (?P<src>[0-9a-fA-F:.]+):?\d* \S+ \S+ \[[^\]]+\] '
+                  r'"(?P<meth>[A-Z]+) (?P<url>\S+)[^"]*" (?P<code>\d{3}) (?P<bytes>-?\d+)')
+# standard "option httplog": src:port [date] fe be/srv Tq/Tw/Tc/Tr/Ta status bytes ... {captures} "METHOD url HTTP/x"
+HTTPLOG = re.compile(r'^(?P<ts>\S+) \S+ \S+: (?P<src>[0-9a-fA-F:.]+?):\d+ \[[^\]]+\] \S+ \S+ \S+ (?P<code>\d{3}) (?P<bytes>-?\d+) '
+                     r'.*?"(?P<meth>[A-Z]+) (?P<url>\S+)[^"]*"\s*$')
+BRACES = re.compile(r'\{([^}]*)\}')
+QUOTED_TAIL = re.compile(r'"([^"]*)" "([^"]*)" "([^"]*)" "([^"]*)" "([^"]*)" ?$')
+
+class Ev:
+    __slots__ = ("ts", "date", "time", "src", "ip", "meth", "url", "path", "query", "code", "bytes", "host", "sess")
+
+def parse_line(line, fmt):
+    m = HEAD.match(line)
+    tail = line[m.end():] if m else ""
+    if not m:
+        m = HTTPLOG.match(line)
+        if not m:
+            return None
+        tail = line[:m.start("meth")]
+    host = rip = sess = ""
+    if fmt in ("auto", "captures"):
+        b = BRACES.findall(tail)
+        if b:
+            parts = b[0].split("|") + ["", "", ""]
+            host, rip, sess = parts[0], parts[1], parts[2]
+    if not host and fmt in ("auto", "quoted"):
+        q = QUOTED_TAIL.search(line)
+        if q:
+            host, rip, sess = q.group(3), q.group(4), q.group(5)
+    e = Ev()
+    e.ts = m.group("ts"); e.date = e.ts[:10]; e.time = e.ts[11:19]
+    e.src = m.group("src"); e.ip = rip or e.src
+    e.meth = m.group("meth"); e.url = m.group("url")
+    u = e.url
+    if u.startswith("http://") or u.startswith("https://"):
+        p = urllib.parse.urlsplit(u); u = p.path + ("?" + p.query if p.query else "")
+        host = host or p.netloc
+    e.path, _, e.query = u.partition("?")
+    e.code = m.group("code"); e.bytes = int(m.group("bytes"))
+    e.host = host.lower().split(":")[0]; e.sess = sess
+    return e
+
+def open_any(f):
+    return gzip.open(f, "rt", errors="replace") if f.endswith(".gz") else open(f, errors="replace")
+
+def events(c, files=None, since=None, until=None):
+    paths = []
+    for pat in (files or c["files"]):
+        paths += sorted(glob.glob(pat)) or [pat]
+    for f in paths:
+        if not os.path.exists(f):
+            print(f"owl-secure: log not found: {f}", file=sys.stderr); continue
+        with open_any(f) as fh:
+            for line in fh:
+                e = parse_line(line, c["format"])
+                if not e or (c["hosts"] and e.host not in c["hosts"]):
+                    continue
+                if since and e.time < since: continue
+                if until and e.time > until: continue
+                yield e
+
+def decoded(e):
+    s = e.path + ("?" + e.query if e.query else "")
+    for _ in range(2):
+        s = urllib.parse.unquote_plus(s)
+    return s
+
+def classify(e):
+    d = decoded(e)
+    return [name for name, rx in ATTACKS if rx.search(d)]
+
+def is_login(e, c):
+    return e.meth == "POST" and e.path in c["login_paths"]
+
+def short(s, n=12):
+    return (s[:n] + "…") if s and len(s) > n else (s or "-")
+
+# ---------------------------------------------------------------- commands
+def cmd_scan(c, a):
+    by = collections.defaultdict(lambda: {"n": 0, "passed": 0, "kinds": collections.Counter(), "ips": set(), "sess": set(), "first": None, "last": None, "ex": []})
+    total = 0
+    for e in events(c, a.log, a.since, a.until):
+        total += 1
+        k = classify(e)
+        if not k:
+            continue
+        key = e.sess if (a.by == "session" and e.sess) else e.ip
+        r = by[key]
+        r["n"] += 1; r["kinds"].update(k); r["ips"].add(e.ip)
+        if e.sess: r["sess"].add(e.sess)
+        r["first"] = r["first"] or f"{e.date} {e.time}"; r["last"] = f"{e.date} {e.time}"
+        passed = e.code not in c["blocked"]
+        if passed: r["passed"] += 1
+        if len(r["ex"]) < a.examples or (passed and len(r["ex"]) < a.examples + 3):
+            r["ex"].append(f'{e.time} {e.code}{" PASSED" if passed else ""} {e.meth} {e.host} {decoded(e)[:110]}')
+    print(f"owl-secure scan: {total} requests read, {sum(r['n'] for r in by.values())} attack-pattern requests from {len(by)} {a.by}s\n")
+    rows = sorted(by.items(), key=lambda x: (-x[1]["passed"], -x[1]["n"]))
+    for key, r in rows[:a.top]:
+        flag = "  <-- PASSED THE PROXY" if r["passed"] else ""
+        print(f"{key}  attempts={r['n']} passed={r['passed']}  {r['first']} .. {r['last'][11:]}{flag}")
+        print(f"   kinds: {dict(r['kinds'])}   ips: {', '.join(sorted(r['ips']))[:120]}   sessions: {', '.join(short(s) for s in sorted(r['sess']))[:120] or '-'}")
+        for x in r["ex"]:
+            print("     " + x)
+    if any(r["passed"] for r in by.values()):
+        print("\nSome attack requests reached the application (not 403/429). Check them with: owl-secure who <ip|session>")
+
+def collect(c, a, key):
+    evs = [e for e in events(c, a.log, a.since, a.until)]
+    mine = [e for e in evs if e.sess == key or e.ip == key]
+    ips = {e.ip for e in mine}
+    sess = {e.sess for e in mine if e.sess}
+    # login events from the same IPs: POST login -> next request carries the new (work) session
+    logins = []
+    last_login = {}
+    for e in evs:
+        if e.ip not in ips:
+            continue
+        if is_login(e, c):
+            last_login[e.ip] = e
+            if e.code in c["login_ok"]:
+                logins.append({"time": f"{e.date} {e.time}", "ip": e.ip, "login_sess": e.sess, "ok": True, "work_sess": None})
+            elif e.code in c["login_fail"]:
+                logins.append({"time": f"{e.date} {e.time}", "ip": e.ip, "login_sess": e.sess, "ok": False, "work_sess": None})
+        elif e.sess and logins and logins[-1]["ok"] and logins[-1]["work_sess"] is None and logins[-1]["ip"] == e.ip:
+            logins[-1]["work_sess"] = e.sess
+    if key in sess or not ipaddress_like(key):
+        rel = [l for l in logins if l["ok"] and (l["work_sess"] == key or l["login_sess"] == key)]
+    else:
+        rel = logins
+    return evs, mine, ips, sess, rel
+
+def ipaddress_like(s):
+    try:
+        ipaddress.ip_address(s); return True
+    except ValueError:
+        return False
+
+def cmd_who(c, a):
+    _, mine, ips, sess, logins = collect(c, a, a.key)
+    if not mine:
+        print("nothing found for", a.key); return
+    codes = collections.Counter(e.code for e in mine)
+    att = [(e, classify(e)) for e in mine]
+    att = [(e, k) for e, k in att if k]
+    print(f"{a.key}: {len(mine)} requests, {mine[0].date} {mine[0].time} .. {mine[-1].time}")
+    print(f"  IPs: {', '.join(sorted(ips))}")
+    print(f"  sessions: {', '.join(sorted(sess)) or '-'}")
+    print(f"  hosts: {dict(collections.Counter(e.host for e in mine).most_common(5))}")
+    print(f"  status: {dict(codes.most_common(8))}")
+    ok = [l for l in logins if l["ok"]]
+    fail = [l for l in logins if not l["ok"]]
+    print(f"  logins: {len(ok)} ok, {len(fail)} failed")
+    for l in ok[:10]:
+        print(f"     OK {l['time']} ip={l['ip']} login-session={l['login_sess'] or '-'} -> work-session={l['work_sess'] or '-'}")
+    print(f"  attack attempts: {len(att)} ({sum(1 for e, _ in att if e.code not in c['blocked'])} passed)")
+    for e, k in att[:a.limit]:
+        print(f"     {e.time} {e.code}{' PASSED' if e.code not in c['blocked'] else ''} {'/'.join(k)} {decoded(e)[:110]}")
+    print(f"  top pages: {collections.Counter(e.path for e in mine).most_common(8)}")
+    if a.timeline:
+        print("  timeline:")
+        for e in mine[:a.limit]:
+            print(f"     {e.time} {e.ip:15} {short(e.sess,10):11} {e.code} {e.meth} {decoded(e)[:100]}")
+
+def cmd_bruteforce(c, a):
+    st = collections.defaultdict(list)
+    for e in events(c, a.log, a.since, a.until):
+        if is_login(e, c) and (e.code in c["login_ok"] or e.code in c["login_fail"] or e.code in c["blocked"]):
+            st[e.ip].append(e)
+    rows = []
+    for ip, evs in st.items():
+        fails = 0; hit = None; mx = 0; win = collections.deque()
+        for e in evs:
+            if e.code in c["login_fail"]:
+                fails += 1
+                t = datetime.fromisoformat(e.ts[:19])
+                win.append(t)
+                while (t - win[0]).total_seconds() > 60: win.popleft()
+                mx = max(mx, len(win))
+            elif e.code in c["login_ok"] and fails >= a.min_fails and hit is None:
+                hit = e
+        if hit or (a.all and fails >= a.min_fails):
+            rows.append((fails, mx, ip, hit, sum(1 for e in evs if e.code in c["login_ok"]), sum(1 for e in evs if e.code in c["blocked"])))
+    rows.sort(key=lambda r: (-(r[3] is not None), -r[1], -r[0]))
+    print(f"owl-secure bruteforce: IPs with >= {a.min_fails} failed logins{' followed by a success' if not a.all else ''}\n")
+    print(f"{'IP':40} {'fails':>5} {'max/min':>7} {'ok':>4} {'limited':>7}  first success after fails (session)")
+    for fails, mx, ip, hit, ok, lim in rows[:a.top]:
+        s = f"{hit.date} {hit.time} ({hit.sess or '-'})" if hit else "-"
+        print(f"{ip:40} {fails:5} {mx:7} {ok:4} {lim:7}  {s}")
+    print("\nmax/min = most failed logins inside 60 s. People mistyping do 2-5; scripts do 10+.")
+    print("Shared IPs (campus NAT, mobile CGNAT) mix many users -- confirm with: owl-secure who <ip>")
+
+def cmd_learn(c, a):
+    rows = []                      # (param, value, ip, session, is_attack)
+    attackers = set()
+    n = 0
+    for e in events(c, a.log, a.since, a.until):
+        if not e.path.startswith(a.path) or not e.query:
+            continue
+        n += 1
+        att = bool(classify(e))
+        if att:
+            attackers.add(e.ip)
+            if e.sess: attackers.add(e.sess)
+        for k, v in urllib.parse.parse_qsl(e.query, keep_blank_values=True):
+            rows.append((k, v, e.ip, e.sess, att))
+    # values sent by an IP/session that also sent attack patterns do not count as "normal use"
+    seen = collections.defaultdict(collections.Counter)
+    bad = collections.defaultdict(collections.Counter)
+    for k, v, ip, sess, att in rows:
+        if v == "" or v.isdigit():
+            seen[k]["numeric"] += 1
+        elif att or ip in attackers or (sess and sess in attackers):
+            seen[k]["attacker"] += 1; bad[k][(v[:40], ip, True)] += 1
+        else:
+            seen[k]["other"] += 1; bad[k][(v[:40], ip, False)] += 1
+    print(f"owl-secure learn: {n} requests to {a.path}*  ({len([x for x in attackers if ipaddress_like(x)])} attacking IPs excluded)\n")
+    print(f"{'param':24} {'numeric/empty':>14} {'other':>7} {'attacker':>9}  verdict")
+    safe = []
+    for k, cnt in sorted(seen.items(), key=lambda x: -sum(x[1].values())):
+        num, oth, atk = cnt["numeric"], cnt["other"], cnt["attacker"]
+        ratio = oth / max(num + oth, 1)
+        verdict = "NUMERIC -> safe to enforce" if num >= a.min_seen and ratio <= a.max_other else ("mixed -- do not enforce" if num else "text param")
+        if verdict.startswith("NUMERIC"): safe.append(k)
+        print(f"{k:24} {num:14} {oth:7} {atk:9}  {verdict}")
+        if (oth or atk) and a.verbose:
+            for (v, ip, isatk), m in bad[k].most_common(6):
+                print(f"{'':26}{m:>4}x {v!r} {ip}{' (attacker)' if isatk else ''}")
+    if safe:
+        print("\nSuggested lines for haproxy (or put them in owl-patch.conf -> numeric_params):")
+        for k in safe:
+            print(f"        acl owl_badnum url_param({k}) -m reg [^0-9]")
+
+def cmd_report(c, a):
+    _, mine, ips, sess, logins = collect(c, a, a.key)
+    if not mine:
+        print("nothing found for", a.key); return
+    att = [(e, classify(e)) for e in mine]
+    att = [(e, k) for e, k in att if k]
+    passed = [(e, k) for e, k in att if e.code not in c["blocked"]]
+    ok = [l for l in logins if l["ok"]]
+    out = []
+    w = out.append
+    w(f"# Incident report: {a.key}\n")
+    w(f"Generated by owl-secure {VERSION} on {datetime.now():%Y-%m-%d %H:%M} from the HAProxy log.\n")
+    w("## Summary\n")
+    w(f"| | |\n|---|---|\n| Period | {mine[0].date} {mine[0].time} - {mine[-1].time} |\n| Requests | {len(mine)} |")
+    w(f"| Attack attempts | {len(att)} ({len(passed)} reached the application) |\n| Kinds | {', '.join(f'{k} x{v}' for k, v in collections.Counter(x for _, ks in att for x in ks).items()) or '-'} |")
+    w(f"| IPs | {', '.join(sorted(ips))} |\n| Hosts | {', '.join(sorted({e.host for e in mine}))} |\n")
+    w("## Accounts (sessions)\n")
+    if ok:
+        w("| Login time | IP | Login session | Session after login |\n|---|---|---|---|")
+        for l in ok:
+            w(f"| {l['time']} | {l['ip']} | `{l['login_sess'] or '-'}` | `{l['work_sess'] or '-'}` |")
+    else:
+        w("No successful login found in the log for this key. Sessions seen: " + (", ".join(f"`{s}`" for s in sorted(sess)) or "none"))
+    w("\nThe application maps a session ID to a user (PHP: `sess_<ID>` file or Redis key, or the app's login log).\n")
+    w("## Attack requests\n")
+    w("| Time | Status | Kind | Request |\n|---|---|---|---|")
+    for e, k in att[:200]:
+        w(f"| {e.time} | {e.code}{' **PASSED**' if e.code not in c['blocked'] else ''} | {'/'.join(k)} | `{decoded(e)[:140].replace('|', '%7C')}` |")
+    w("\n## What to do\n")
+    w("1. Developers: find the user(s) behind the session IDs above; lock or reset the account.")
+    if passed:
+        w("2. **Some requests reached the application.** Check that the parameters involved are bound as SQL parameters / cast to int, and look at DB/app logs for this period.")
+    w("3. Keep the proxy rule (owl-patch) until the code fix is deployed.")
+    text = "\n".join(out) + "\n"
+    if a.out:
+        open(a.out, "w", encoding="utf-8").write(text); print("written", a.out)
+    else:
+        print(text)
+
+def main():
+    p = argparse.ArgumentParser(prog="owl-secure", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-c", "--conf", default=os.environ.get("OWL_SECURE_CONF", "/etc/owl-secure.conf"))
+    p.add_argument("--log", action="append", help="log file/glob (repeatable, .gz ok); default from config")
+    p.add_argument("--host", action="append", help="only these Host headers (repeatable)")
+    p.add_argument("--since", help="HH:MM[:SS]"); p.add_argument("--until", help="HH:MM[:SS]")
+    p.add_argument("-V", "--version", action="version", version=VERSION)
+    sp = p.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("scan"); s.add_argument("--by", choices=["ip", "session"], default="ip"); s.add_argument("--top", type=int, default=20); s.add_argument("--examples", type=int, default=3)
+    s = sp.add_parser("who"); s.add_argument("key"); s.add_argument("--timeline", action="store_true"); s.add_argument("--limit", type=int, default=40)
+    s = sp.add_parser("bruteforce"); s.add_argument("--min-fails", type=int, default=10); s.add_argument("--all", action="store_true"); s.add_argument("--top", type=int, default=30)
+    s = sp.add_parser("learn"); s.add_argument("path"); s.add_argument("--min-seen", type=int, default=50); s.add_argument("--max-other", type=float, default=0.002); s.add_argument("-v", "--verbose", action="store_true")
+    s = sp.add_parser("report"); s.add_argument("key"); s.add_argument("-o", "--out")
+    a = p.parse_args()
+    c = load_conf(a.conf)
+    if a.host: c["hosts"] = {h.lower() for h in a.host}
+    {"scan": cmd_scan, "who": cmd_who, "bruteforce": cmd_bruteforce, "learn": cmd_learn, "report": cmd_report}[a.cmd](c, a)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass

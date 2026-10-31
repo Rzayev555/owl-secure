@@ -1,0 +1,29 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.8", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: sh tests/run.sh
+      - run: shellcheck install.sh tests/run.sh
+  haproxy-config:
+    runs-on: ubuntu-latest
+    container: haproxy:2.8
+    steps:
+      - uses: actions/checkout@v4
+      - name: generated block passes haproxy -c
+        run: |
+          apt-get update -qq && apt-get install -y -qq python3 >/dev/null
+          mkdir -p /tmp/o
+          printf 'global\ndefaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\nfrontend http-in\n  bind :8080\n  default_backend b\nbackend b\n  server s 127.0.0.1:9\n' > /tmp/o/haproxy.cfg
+          printf '[patch]\nhaproxy_cfg=/tmp/o/haproxy.cfg\nfrontend=http-in\nhosts=app.example.edu\npaths=/docs/download\nnumeric_params=doc_id,term\npage=/tmp/o/owl-block.html\nsession_cookie=PHPSESSID\nreload_cmd=true\n' > /tmp/o/p.conf
+          python3 bin/owl-patch -c /tmp/o/p.conf apply
+          haproxy -c -f /tmp/o/haproxy.cfg
+          python3 bin/owl-patch -c /tmp/o/p.conf remove

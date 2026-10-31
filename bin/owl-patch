@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""owl-patch -- install / update / remove the owl-secure virtual patch in haproxy.cfg.
+
+The patch: on the configured hosts (and optional path prefixes) every listed query parameter
+must be numeric or empty. Anything else (SQLi payloads like `1 ORDER BY 1-- -`, `' OR 1=1`,
+`sleep(5)`) gets HTTP 403 with a warning page that shows the client IP and time.
+Pick the parameters with `owl-secure learn <path>` first -- it shows which ones are always numeric.
+
+  owl-patch show       print the block that would be inserted
+  owl-patch check      apply to a temp copy and run `haproxy -c` (changes nothing)
+  owl-patch apply      backup haproxy.cfg, insert/replace the block, haproxy -c, reload
+  owl-patch remove     backup, delete the block, haproxy -c, reload
+  owl-patch rollback   restore the newest owl-patch backup and reload
+  owl-patch test URL   request URL through the local haproxy and show status (expects 403)
+
+The block lives between two marker lines, so apply is idempotent and remove is exact.
+Config: /etc/owl-secure.conf section [patch] (see owl-secure.conf.example).
+"""
+import argparse, configparser, glob, os, re, shutil, subprocess, sys, tempfile, time
+
+BEGIN = "# >>> owl-secure virtual patch (managed by owl-patch, edit /etc/owl-secure.conf instead)"
+END = "# <<< owl-secure virtual patch"
+HERE = os.path.dirname(os.path.realpath(__file__))
+TEMPLATE_DIRS = [os.path.join(HERE, "..", "share"), "/usr/local/share/owl-secure"]
+
+IP_EXPR = {
+    "cf": "%[req.hdr(CF-Connecting-IP),ipmask(32,128)]",
+    "src": "%[src]",
+}
+
+def conf(path):
+    cp = configparser.ConfigParser()
+    cp.read_dict({"patch": {
+        "haproxy_cfg": "/etc/haproxy/haproxy.cfg",
+        "frontend": "", "hosts": "", "paths": "", "numeric_params": "",
+        "page": "/etc/haproxy/errors/owl-block.html",
+        "real_ip": "cf", "session_cookie": "",
+        "org_name": "", "contact": "IT support",
+        "reload_cmd": "systemctl reload haproxy",
+    }})
+    if os.path.exists(path):
+        cp.read(path)
+    p = dict(cp["patch"])
+    for k in ("hosts", "paths", "numeric_params"):
+        p[k] = [x.strip() for x in p[k].split(",") if x.strip()]
+    if not p["frontend"] or not p["hosts"] or not p["numeric_params"]:
+        sys.exit(f"owl-patch: set frontend, hosts and numeric_params in [patch] of {path}")
+    for v in p["numeric_params"]:
+        if not re.fullmatch(r"[A-Za-z0-9_\-\[\]]+", v):
+            sys.exit(f"owl-patch: bad parameter name {v!r}")
+    return p
+
+def block(p):
+    L = [BEGIN]
+    for h in p["hosts"]:
+        L.append(f"        acl owl_host hdr(host),field(1,:) -i {h}")
+    for path in p["paths"]:
+        L.append(f"        acl owl_path path_beg -i {path}")
+    for k in p["numeric_params"]:
+        L.append(f"        acl owl_badnum url_param({k}) -m reg [^0-9]")
+    cond = "owl_host" + (" owl_path" if p["paths"] else "") + " owl_badnum"
+    L.append(f'        http-request return status 403 content-type "text/html; charset=utf-8" lf-file {p["page"]} if {cond}')
+    L.append(END)
+    return L
+
+def page_html(p):
+    src = next((os.path.join(d, "owl-block.html") for d in TEMPLATE_DIRS if os.path.exists(os.path.join(d, "owl-block.html"))), None)
+    if not src:
+        sys.exit("owl-patch: share/owl-block.html template not found")
+    html = open(src, encoding="utf-8").read()
+    ip = IP_EXPR.get(p["real_ip"]) or (f"%[req.hdr({p['real_ip'].split(':', 1)[1]}),ipmask(32,128)]" if p["real_ip"].startswith("header:") else IP_EXPR["src"])
+    sess = ""
+    if p["session_cookie"]:
+        # only [A-Za-z0-9], first 8 chars: the visitor sees that the request is tied to their session, nothing injectable
+        sess = f'<br>Sessiya: %[req.cook({p["session_cookie"]}),regsub([^A-Za-z0-9],,g),bytes(0,8)]…'
+    html = (html.replace("{{IP}}", ip).replace("{{SESSION_LINE}}", sess)
+                .replace("{{ORG}}", p["org_name"] or "").replace("{{CONTACT}}", p["contact"]))
+    if "%" in re.sub(r"%\[[^\]]*\]", "", html).replace("%%", ""):
+        sys.exit("owl-patch: template has a bare '%' (write %% in HTML/CSS)")
+    return html
+
+def insert(text, p):
+    lines = text.split("\n")
+    # drop an old block
+    if BEGIN in lines:
+        b = lines.index(BEGIN); e = lines.index(END, b)
+        del lines[b:e + 1]
+    fe = None
+    for i, l in enumerate(lines):
+        if re.match(rf"^\s*frontend\s+{re.escape(p['frontend'])}\s*$", l):
+            fe = i; break
+    if fe is None:
+        sys.exit(f"owl-patch: frontend {p['frontend']!r} not found in {p['haproxy_cfg']}")
+    end = len(lines)
+    for j in range(fe + 1, len(lines)):
+        if re.match(r"^\s*(frontend|backend|listen|defaults|global|peers|resolvers|userlist|program|cache)\b", lines[j]) and not lines[j].startswith((" ", "\t")):
+            end = j; break
+    pos = fe + 1
+    for j in range(fe + 1, end):
+        if re.match(r"^\s*bind\s", lines[j]):
+            pos = j + 1
+    return "\n".join(lines[:pos] + block(p) + lines[pos:])
+
+def remove_block(text):
+    lines = text.split("\n")
+    if BEGIN not in lines:
+        return text, False
+    b = lines.index(BEGIN); e = lines.index(END, b)
+    del lines[b:e + 1]
+    return "\n".join(lines), True
+
+def hap_check(cfg, page_override=None):
+    r = subprocess.run(["haproxy", "-c", "-f", cfg], capture_output=True, text=True)
+    return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+def read(path):
+    return open(path, encoding="latin-1").read()   # haproxy.cfg may contain non-UTF-8 bytes
+
+def write(path, text):
+    tmp = path + ".owl-tmp"
+    with open(tmp, "w", encoding="latin-1") as f:
+        f.write(text)
+    shutil.copymode(path, tmp); os.replace(tmp, path)
+
+def backup(cfg):
+    bk = f"{cfg}.bak-{time.strftime('%Y-%m-%d-%H%M%S')}-owl"
+    shutil.copy2(cfg, bk); return bk
+
+def reload(p):
+    r = subprocess.run(p["reload_cmd"], shell=True, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"owl-patch: reload failed: {r.stderr.strip()}")
+
+def check_with_temp(p, new_text, html):
+    d = tempfile.mkdtemp(prefix="owl-")
+    pg = os.path.join(d, "owl-block.html"); open(pg, "w", encoding="utf-8").write(html)
+    cfg = os.path.join(d, "haproxy.cfg")
+    open(cfg, "w", encoding="latin-1").write(new_text.replace(f"lf-file {p['page']}", f"lf-file {pg}"))
+    ok, out = hap_check(cfg)
+    shutil.rmtree(d, ignore_errors=True)
+    return ok, out
+
+def main():
+    ap = argparse.ArgumentParser(prog="owl-patch", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-c", "--conf", default=os.environ.get("OWL_SECURE_CONF", "/etc/owl-secure.conf"))
+    ap.add_argument("cmd", choices=["show", "check", "apply", "remove", "rollback", "test"])
+    ap.add_argument("url", nargs="?")
+    a = ap.parse_args()
+    p = conf(a.conf)
+    cfg = p["haproxy_cfg"]
+
+    if a.cmd == "show":
+        print("\n".join(block(p))); return
+    if a.cmd == "test":
+        if not a.url: sys.exit("owl-patch test URL   e.g. https://app.example/docs/download?id=1%20ORDER%20BY%201")
+        r = subprocess.run(["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", a.url], capture_output=True, text=True)
+        print(r.stdout or r.stderr); return
+
+    text = read(cfg)
+    if a.cmd in ("check", "apply"):
+        html = page_html(p)
+        new = insert(text, p)
+        ok, out = check_with_temp(p, new, html)
+        print(("haproxy -c: OK" if ok else "haproxy -c FAILED:\n" + out))
+        if not ok: sys.exit(1)
+        if a.cmd == "check":
+            print("\n".join(block(p))); return
+        bk = backup(cfg); print("backup", bk)
+        os.makedirs(os.path.dirname(p["page"]), exist_ok=True)
+        open(p["page"], "w", encoding="utf-8").write(html); os.chmod(p["page"], 0o644)
+        write(cfg, new)
+        ok, out = hap_check(cfg)
+        if not ok:
+            shutil.copy2(bk, cfg); sys.exit("haproxy -c failed after write, restored backup:\n" + out)
+        reload(p); print("applied and reloaded. rollback: owl-patch rollback")
+    elif a.cmd == "remove":
+        new, found = remove_block(text)
+        if not found: print("no owl-secure block in", cfg); return
+        bk = backup(cfg); print("backup", bk)
+        write(cfg, new)
+        ok, out = hap_check(cfg)
+        if not ok:
+            shutil.copy2(bk, cfg); sys.exit("haproxy -c failed, restored backup:\n" + out)
+        reload(p); print("removed and reloaded")
+    elif a.cmd == "rollback":
+        bks = sorted(glob.glob(cfg + ".bak-*-owl"))
+        if not bks: sys.exit("no owl-patch backups")
+        shutil.copy2(bks[-1], cfg)
+        ok, out = hap_check(cfg)
+        if not ok: sys.exit("restored file does not pass haproxy -c:\n" + out)
+        reload(p); print("restored", bks[-1], "and reloaded")
+
+if __name__ == "__main__":
+    main()
