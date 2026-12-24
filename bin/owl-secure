@@ -17,7 +17,7 @@ Log: HAProxy httplog with captured request headers, in one of two layouts (see [
 import argparse, collections, configparser, glob, gzip, ipaddress, os, re, sys, urllib.parse
 from datetime import datetime
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 DEFAULTS = {
     "log": {"files": "/var/log/haproxy.log", "format": "auto"},
@@ -31,7 +31,7 @@ DEFAULTS = {
 }
 
 ATTACKS = [
-    ("SQLi", re.compile(r"(union(\s|\+|%20|/\*.*?\*/)+(all(\s|\+|%20)+)?select|\bselect\b.{0,60}\bfrom\b|sleep\s*\(\s*\d|benchmark\s*\(|pg_sleep|waitfor\s+delay|information_schema|extractvalue\s*\(|updatexml\s*\(|\border\s+by\s+\d+|'\s*(or|and)\s+['\d]|=[^&=]*\d'(\s|&|$)|=[^&=]*'\s*(--|#|/\*)|--\s*-?(&|$)|;\s*(drop|insert|update|delete)\b)", re.I)),
+    ("SQLi", re.compile(r"(union(\s|\+|%20|/\*.*?\*/)+(all(\s|\+|%20)+)?select|\bselect\b.{0,60}\bfrom\b|sleep\s*\(\s*\d|benchmark\s*\(|pg_sleep|waitfor\s+delay|information_schema|extractvalue\s*\(|updatexml\s*\(|\border\s+by\s+\d+|'\s*(or|and)\s+['\d]|=[^&=]*\d'(\s|&|$)|=[^&=]*'\s*(--|#|/\*)|['\x22)\d]\s*--(\s|&|$)|;\s*(drop|insert|update|delete)\b)", re.I)),
     ("XSS", re.compile(r"(<\s*script|javascript:|onerror\s*=|onload\s*=|<\s*svg|<\s*img[^>]+src)", re.I)),
     ("Traversal", re.compile(r"(\.\./|\.\.\\|/etc/passwd|win\.ini|/proc/self)", re.I)),
     ("RCE", re.compile(r"(\$\{jndi:|vendor/phpunit|eval-stdin|/cgi-bin/|_ignition|/actuator|/console/|cmd=|;\s*(wget|curl)\s|/HNAP1|/bsh\.servlet|\|\s*sh\b)", re.I)),

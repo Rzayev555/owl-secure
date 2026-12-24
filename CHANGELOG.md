@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.1 — 2026-12-25
+
+- `owl-secure` scan: fixed an SQLi false positive. A bare `--` inside a request
+  value (e.g. a legitimate dropdown placeholder like `-- Select --`) was treated
+  as a SQL line comment. The rule now requires a quote, closing paren or digit
+  immediately before `--` (real break-out context: `1'--`, `1 --`, `)--`), so
+  plain text values with `--` are no longer flagged. Real quoted/numeric
+  comment injection is still detected. Added regression tests for both.
+
 ## 1.0.0 — 2026-11-01
 
 - `owl-secure`: scan / who / bruteforce / learn / report over HAProxy logs (CLF-like and httplog, captures in braces or quoted fields, .gz).
